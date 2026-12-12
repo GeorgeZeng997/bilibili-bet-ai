@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.10", "3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
 
@@ -33,8 +33,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Byte-compile all modules
-        run: python -m py_compile auth.py bili_client.py cli.py ledger.py quant.py
+      - name: Byte-compile all modules and tests
+        run: python -m compileall -q auth.py bili_client.py cli.py ledger.py quant.py tests
+
+      - name: Verify CLI entrypoint
+        run: |
+          python cli.py --help
+          python cli.py bet --help
 
       - name: Run unit test suite
         run: python -m unittest discover -s tests -v

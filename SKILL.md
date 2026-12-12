@@ -30,14 +30,14 @@ When the user asks you to scan Bilibili prediction markets, audit settled profit
    - Hold off on `SNIPE_LATER` (`hours_to_close > 24h`), advising the user to re-probe within `3–8h` before market close unless they explicitly request an early position (`--ignore-drift`).
 3. Present a clear summary table showing: Market ID, Title, Hours to Close, Pool Size, Recommended Option, Static Snapshot Odds vs. Drift-Discounted Terminal Odds, Estimated $p_{\text{true}}$, Conservative $+EV\%$, and Recommended Coin Stake.
 
-## Step 4: Dry-Run Preview, Execute Approved Bets & Review Analytics
-1. Preview exposure and live odds safely before committing coins using `--dry-run`:
+## Step 4: Dry-Run Preview (Default), Execute Approved Bets & Review Analytics
+1. Preview exposure and live odds safely before committing coins (`cli.py bet` defaults to dry-run mode unless `--execute` is explicitly passed):
    ```bash
    python -X utf8 cli.py bet --source plaza --id <id> --opt <opt_idx> --coins <n> --prob <p_true> --dry-run
    ```
-2. Once the user approves the portfolio, execute each bet sequentially with risk guardrails enabled:
+2. Once the user explicitly approves the portfolio, execute each bet sequentially with `--execute`, idempotency keys, and risk guardrails enabled:
    ```bash
-   python -X utf8 cli.py bet --source plaza --id <id> --opt <opt_idx> --coins <n> --no-duplicate --max-exposure-pct 0.35 --title "<title>" --opt-desc "<opt>" --prob <p_true> --reason "<rationale>"
+   python -X utf8 cli.py bet --source plaza --id <id> --opt <opt_idx> --coins <n> --execute --no-duplicate --max-exposure-pct 0.35 --max-daily-loss 50 --idempotency-key "plaza-<id>-<opt_idx>" --title "<title>" --opt-desc "<opt>" --prob <p_true> --reason "<rationale>"
    ```
-   (`BiliClient.place_plaza_bet` automatically handles `-702` rate-limit backoff, and `cli.py bet --source esports` enforces Bilibili's 10-coin per-question cap locally.)
+   (`BiliClient.place_plaza_bet` automatically handles `-702` rate-limit backoff, SQLite `BEGIN IMMEDIATE` reservation prevents concurrent duplicate execution, and both `BiliClient` and `cli.py bet --source esports` enforce Bilibili's 10-coin per-question cap locally.)
 3. Audit quantitative performance (ROI %, Profit Factor, Max Drawdown, Brier calibration score) or export records at any time via `python -X utf8 cli.py analytics --export data/ledger.csv`.

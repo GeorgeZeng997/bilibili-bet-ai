@@ -33,12 +33,34 @@ class OptionAnalysis:
     note: str
 
 
+def _safe_nonneg_float(value: object, default: float = 0.0) -> float:
+    """Converts value to a finite non-negative float, returning default otherwise."""
+    try:
+        val = float(value)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return default
+    if not math.isfinite(val) or val < 0.0:
+        return default
+    return val
+
+
+def _safe_calc(calc_fn, predict_id: int, opt_idx: int, coins: int) -> float:
+    """Calls calc_fn defensively and guarantees a finite non-negative float."""
+    if coins <= 0:
+        return 0.0
+    try:
+        res = calc_fn(predict_id, opt_idx, coins)
+    except Exception:
+        return 0.0
+    return _safe_nonneg_float(res, default=0.0)
+
+
 def parse_pool_coins(display_text: str) -> float:
     """
     Extracts pool size in coins from Bilibili display strings (including 10k / 100M suffixes
     or plain numeric strings like '3580').
     """
-    if not display_text:
+    if display_text is None or display_text == "":
         return 0.0
     cleaned = str(display_text).replace(",", "")
     m = _POOL_PREFIX_RE.search(cleaned)
@@ -52,6 +74,8 @@ def parse_pool_coins(display_text: str) -> float:
         val *= 10000.0
     elif unit == _UNIT_YI:
         val *= 100000000.0
+    if not math.isfinite(val) or val < 0.0:
+        return 0.0
     return val
 
 
@@ -66,8 +90,13 @@ def parse_hours_to_close(text: str, now_ts: Optional[float] = None) -> Optional[
     if not raw:
         return None
 
+    if now_ts is not None and not math.isfinite(now_ts):
+        return None
     now_epoch = now_ts if now_ts is not None else time.time()
-    now_dt = datetime.datetime.fromtimestamp(now_epoch)
+    try:
+        now_dt = datetime.datetime.fromtimestamp(now_epoch)
+    except (ValueError, OverflowError, OSError):
+        return None
 
     if re.fullmatch(r"\d{9,13}", raw):
         ts_val = float(raw)
@@ -126,7 +155,7 @@ def compute_odds_drift_retention(
     """
     reasons: List[str] = []
 
-    if pool_coins <= 0:
+    if not math.isfinite(pool_coins) or pool_coins <= 0:
         pool_factor = 0.85
     elif pool_coins < 5000:
         pool_factor = 0.50
@@ -141,21 +170,23 @@ def compute_odds_drift_retention(
     else:
         pool_factor = 1.00
 
-    if hours_to_close is None:
+    if hours_to_close is None or not math.isfinite(hours_to_close):
         time_factor = 0.85
-    elif hours_to_close <= 6.0:
-        time_factor = 0.98
-        reasons.append(f"prime late-sniping window ({hours_to_close:.1f}h), pool mature")
-    elif hours_to_close <= 12.0:
-        time_factor = 0.93
-    elif hours_to_close <= 24.0:
-        time_factor = 0.85
-    elif hours_to_close <= 72.0:
-        time_factor = 0.72
-        reasons.append(f"{hours_to_close:.1f}h until close, pool still maturing")
     else:
-        time_factor = 0.58
-        reasons.append(f"distant market ({hours_to_close:.1f}h to close), high terminal odds drift")
+        hrs = max(0.0, hours_to_close)
+        if hrs <= 6.0:
+            time_factor = 0.98
+            reasons.append(f"prime late-sniping window ({hrs:.1f}h), pool mature")
+        elif hrs <= 12.0:
+            time_factor = 0.93
+        elif hrs <= 24.0:
+            time_factor = 0.85
+        elif hrs <= 72.0:
+            time_factor = 0.72
+            reasons.append(f"{hrs:.1f}h until close, pool still maturing")
+        else:
+            time_factor = 0.58
+            reasons.append(f"distant market ({hrs:.1f}h to close), high terminal odds drift")
 
     retention = round(max(0.35, min(1.0, pool_factor * time_factor)), 3)
     return retention, "; ".join(reasons)
@@ -163,9 +194,16 @@ def compute_odds_drift_retention(
 
 def apply_drift_haircut(raw_odds: float, retention: float) -> float:
     """Discounts excess decimal odds `(raw_odds - 1)` by `retention` while preserving <=1.0x traps."""
-    if raw_odds <= 1.0 or retention >= 0.999:
+    if not math.isfinite(raw_odds) or raw_odds <= 0.0:
+        return 0.0
+    if raw_odds <= 1.0:
         return raw_odds
-    return 1.0 + (raw_odds - 1.0) * retention
+    if not math.isfinite(retention):
+        return 1.0
+    clamped_ret = max(0.0, min(1.0, retention))
+    if clamped_ret >= 0.999:
+        return raw_odds
+    return 1.0 + (raw_odds - 1.0) * clamped_ret
 
 
 def fractional_kelly_fixed_odds(
@@ -175,36 +213,57 @@ def fractional_kelly_fixed_odds(
     kelly_fraction: float = 0.25,
     max_bet_ratio: float = 0.10,
     max_single_bet: int = 200,
+    min_bet: int = 1,
 ) -> int:
     """
     Standard Fractional Kelly for fixed or deep-pool odds:
       f* = alpha * (p * b - q) / b, where b = decimal_odds - 1
+    Enforces finite inputs, [0, 1] caps on Kelly fraction and bankroll ratio,
+    and [min_bet, max_single_bet] stake bounds.
     """
+    if isinstance(max_single_bet, bool) or isinstance(min_bet, bool):
+        return 0
     if not all(
         math.isfinite(x)
-        for x in (true_prob, decimal_odds, bankroll, kelly_fraction, max_bet_ratio)
+        for x in (true_prob, decimal_odds, bankroll, kelly_fraction, max_bet_ratio, max_single_bet, min_bet)
     ):
         return 0
+    min_stake = int(min_bet)
+    max_stake = int(max_single_bet)
     if (
         decimal_odds <= 1.02
         or true_prob <= 0.0
         or true_prob > 1.0
-        or bankroll < 1.0
+        or bankroll < float(min_stake)
         or kelly_fraction <= 0.0
         or max_bet_ratio <= 0.0
-        or max_single_bet <= 0
+        or min_stake < 1
+        or max_stake < min_stake
     ):
         return 0
+
+    eff_kelly = min(kelly_fraction, 1.0)
+    eff_max_ratio = min(max_bet_ratio, 1.0)
+
     b = decimal_odds - 1.0
     q = 1.0 - true_prob
     raw_f = (true_prob * b - q) / b
-    if raw_f <= 0.0:
+    if not math.isfinite(raw_f) or raw_f <= 0.0:
         return 0
-    f = min(raw_f * kelly_fraction, max_bet_ratio)
+
+    ratio_cap = int(math.floor(bankroll * eff_max_ratio + 1e-12))
+    hard_cap = min(max_stake, ratio_cap, int(math.floor(bankroll)))
+    if hard_cap < min_stake:
+        return 0
+
+    f = min(raw_f * eff_kelly, eff_max_ratio)
     coins = int(round(bankroll * f))
-    if coins < 1 and raw_f >= 0.08 and bankroll >= 10:
-        coins = 1
-    return min(coins, max_single_bet, int(bankroll))
+    if coins < min_stake:
+        if min_stake == 1 and raw_f >= 0.08 and bankroll >= 10.0 and hard_cap >= 1:
+            coins = 1
+        else:
+            return 0
+    return min(coins, hard_cap)
 
 
 def optimize_plaza_bet_with_calc(
@@ -217,6 +276,8 @@ def optimize_plaza_bet_with_calc(
     max_bet_ratio: float = 0.10,
     max_single_bet: int = 200,
     drift_retention: float = 1.0,
+    min_bet: int = 1,
+    min_ev: float = 0.05,
 ) -> Tuple[int, float, float]:
     """
     Uses Bilibili's live `/x/act-community/predict/calc` endpoint plus parimutuel
@@ -226,33 +287,61 @@ def optimize_plaza_bet_with_calc(
       3) Future crowd inflow / smart-money dilution before market close
     Returns (best_coins, conservative_predicted_payout, conservative_effective_odds).
     """
-    pred_10 = calc_fn(predict_id, opt_idx, 10)
-    raw_odds_10 = pred_10 / 10.0 if pred_10 > 0 else 0.0
+    if isinstance(max_single_bet, bool) or isinstance(min_bet, bool):
+        return 0, 0.0, 0.0
+    if not all(
+        math.isfinite(x)
+        for x in (
+            true_prob,
+            bankroll,
+            kelly_fraction,
+            max_bet_ratio,
+            drift_retention,
+            min_ev,
+            max_single_bet,
+            min_bet,
+        )
+    ):
+        return 0, 0.0, 0.0
+
+    pred_10 = _safe_calc(calc_fn, predict_id, opt_idx, 10)
+    raw_odds_10 = pred_10 / 10.0 if pred_10 > 0.0 else 0.0
     term_odds_10 = apply_drift_haircut(raw_odds_10, drift_retention)
+
+    min_stake = int(min_bet)
+    max_stake = int(max_single_bet)
     if (
-        not all(math.isfinite(x) for x in (true_prob, bankroll, kelly_fraction, max_bet_ratio))
-        or true_prob <= 0.0
+        true_prob <= 0.0
         or true_prob > 1.0
-        or bankroll < 1.0
+        or bankroll < float(min_stake)
         or kelly_fraction <= 0.0
         or max_bet_ratio <= 0.0
-        or max_single_bet <= 0
+        or drift_retention <= 0.0
+        or min_stake < 1
+        or max_stake < min_stake
         or term_odds_10 <= 1.02
     ):
         return 0, 0.0, term_odds_10
 
     ev_10 = true_prob * term_odds_10 - 1.0
-    if ev_10 < 0.05:  # Require at least +5% conservative EV edge to bet
+    if not math.isfinite(ev_10) or ev_10 < min_ev:  # Require conservative EV edge to bet
         return 0, 0.0, term_odds_10
 
-    cap = min(max_single_bet, max(1, int(bankroll * max_bet_ratio)), int(bankroll))
+    eff_kelly = min(kelly_fraction, 1.0)
+    eff_max_ratio = min(max_bet_ratio, 1.0)
+    ratio_cap = int(math.floor(bankroll * eff_max_ratio + 1e-12))
+    cap = min(max_stake, ratio_cap, int(math.floor(bankroll)))
+    if cap < min_stake:
+        return 0, 0.0, term_odds_10
+
     baseline_kelly = fractional_kelly_fixed_odds(
         true_prob=true_prob,
         decimal_odds=term_odds_10,
         bankroll=bankroll,
-        kelly_fraction=kelly_fraction,
-        max_bet_ratio=max_bet_ratio,
+        kelly_fraction=eff_kelly,
+        max_bet_ratio=eff_max_ratio,
         max_single_bet=cap,
+        min_bet=min_stake,
     )
     if baseline_kelly <= 0:
         return 0, 0.0, term_odds_10
@@ -260,8 +349,8 @@ def optimize_plaza_bet_with_calc(
     candidates = sorted(
         set(
             c
-            for c in [1, 2, 5, 10, 15, 20, 30, 50, 80, 100, 150, 200, baseline_kelly]
-            if 1 <= c <= cap
+            for c in [min_stake, 1, 2, 5, 10, 15, 20, 30, 50, 80, 100, 150, 200, baseline_kelly, cap]
+            if min_stake <= c <= cap
         )
     )
 
@@ -269,23 +358,28 @@ def optimize_plaza_bet_with_calc(
     best_pred = 0.0
     best_odds = term_odds_10
     best_utility = 0.0
-    eff_bankroll = max(bankroll / max(kelly_fraction, 0.05), float(cap * 2))
+    eff_bankroll = max(bankroll / eff_kelly, float(cap * 2))
 
     for c in candidates:
-        raw_pred = pred_10 if c == 10 else calc_fn(predict_id, opt_idx, c)
-        raw_odds = raw_pred / float(c) if raw_pred > 0 else 0.0
+        raw_pred = pred_10 if c == 10 else _safe_calc(calc_fn, predict_id, opt_idx, c)
+        raw_odds = raw_pred / float(c) if raw_pred > 0.0 else 0.0
         odds = apply_drift_haircut(raw_odds, drift_retention)
         if odds <= 1.02:
             continue
         ev = true_prob * odds - 1.0
-        if ev < 0.05:
+        if not math.isfinite(ev) or ev < min_ev:
             continue
         win_delta = c * (odds - 1.0)
         if c >= eff_bankroll:
             continue
-        u = true_prob * math.log(1.0 + win_delta / eff_bankroll) + (1.0 - true_prob) * math.log(
-            1.0 - c / eff_bankroll
-        )
+        if true_prob >= 1.0:
+            u = math.log(1.0 + win_delta / eff_bankroll)
+        else:
+            u = true_prob * math.log(1.0 + win_delta / eff_bankroll) + (1.0 - true_prob) * math.log(
+                1.0 - c / eff_bankroll
+            )
+        if not math.isfinite(u):
+            continue
         if u > best_utility:
             best_utility = u
             best_c = c
@@ -307,40 +401,78 @@ def evaluate_prediction_options(
     hours_to_close: Optional[float] = None,
     ignore_drift: bool = False,
     snipe_window_hours: float = 24.0,
+    max_bet_ratio: float = 0.10,
+    min_bet: int = 1,
 ) -> List[OptionAnalysis]:
     """
     Evaluates all options of a prediction item given AI-estimated true probabilities,
     applying parimutuel odds-drift discounting and late-sniping window guards unless
     `ignore_drift=True`.
     """
+    safe_snipe = snipe_window_hours if (math.isfinite(snipe_window_hours) and snipe_window_hours >= 0.0) else 24.0
+    safe_hours = (
+        max(0.0, hours_to_close)
+        if (hours_to_close is not None and math.isfinite(hours_to_close))
+        else None
+    )
+
     if ignore_drift:
         retention, drift_note = 1.0, "odds-drift discounting disabled (--ignore-drift)"
     else:
-        retention, drift_note = compute_odds_drift_retention(pool_coins, hours_to_close)
+        retention, drift_note = compute_odds_drift_retention(pool_coins, safe_hours)
 
     results: List[OptionAnalysis] = []
     for opt in options:
         idx = int(opt["opt_idx"])
         desc = str(opt.get("opt_desc") or opt.get("option") or f"Option {idx}")
-        pct = float(opt.get("percent") or 0.0)
-        p_true = float(true_probs.get(idx, 0.0))
+        pct = _safe_nonneg_float(opt.get("percent"), default=0.0)
+        raw_p = true_probs.get(idx, 0.0)
+        try:
+            p_true = float(raw_p)
+        except (ValueError, TypeError):
+            p_true = math.nan
 
-        pred_10 = calc_fn(predict_id, idx, 10)
-        odds_10 = pred_10 / 10.0 if pred_10 > 0 else (100.0 / pct if pct > 0 else 0.0)
+        if not math.isfinite(p_true) or p_true < 0.0 or p_true > 1.0:
+            results.append(
+                OptionAnalysis(
+                    opt_idx=idx,
+                    opt_desc=desc,
+                    crowd_percent=pct,
+                    true_prob=0.0,
+                    effective_odds_10=0.0,
+                    terminal_odds_10=0.0,
+                    drift_retention=retention,
+                    ev_ratio=-1.0,
+                    conservative_ev_ratio=-1.0,
+                    edge_pp=0.0,
+                    recommended_coins=0,
+                    expected_return_coins=0.0,
+                    expected_net_profit=0.0,
+                    effective_odds_at_rec=0.0,
+                    tier="PASS",
+                    note=f"Invalid probability '{raw_p}' (must be finite within [0.0, 1.0])",
+                )
+            )
+            continue
+
+        pred_10 = _safe_calc(calc_fn, predict_id, idx, 10)
+        odds_10 = pred_10 / 10.0 if pred_10 > 0.0 else 0.0
         term_odds_10 = apply_drift_haircut(odds_10, retention)
 
-        implied_p_term = (1.0 / term_odds_10) if term_odds_10 > 0 else (pct / 100.0)
-        raw_ev_10 = p_true * odds_10 - 1.0
-        cons_ev_10 = p_true * term_odds_10 - 1.0
+        implied_p_term = (1.0 / term_odds_10) if term_odds_10 > 0.0 else (pct / 100.0)
+        raw_ev_10 = p_true * odds_10 - 1.0 if odds_10 > 0.0 else -1.0
+        cons_ev_10 = p_true * term_odds_10 - 1.0 if term_odds_10 > 0.0 else -1.0
         edge_pp = (p_true - implied_p_term) * 100.0
 
         is_too_early = (
             not ignore_drift
-            and hours_to_close is not None
-            and hours_to_close > snipe_window_hours
+            and safe_hours is not None
+            and safe_hours > safe_snipe
         )
 
-        if is_too_early and raw_ev_10 >= 0.08:
+        if odds_10 <= 0.0:
+            rec_coins, rec_pred, rec_odds = 0, 0.0, 0.0
+        elif is_too_early and raw_ev_10 >= 0.08:
             rec_coins, rec_pred, rec_odds = 0, 0.0, term_odds_10
         else:
             rec_coins, rec_pred, rec_odds = optimize_plaza_bet_with_calc(
@@ -350,14 +482,19 @@ def evaluate_prediction_options(
                 true_prob=p_true,
                 bankroll=bankroll,
                 kelly_fraction=kelly_fraction,
+                max_bet_ratio=max_bet_ratio,
                 max_single_bet=max_single_bet,
                 drift_retention=retention,
+                min_bet=min_bet,
             )
 
         net_profit = rec_coins * (p_true * rec_odds - 1.0) if rec_coins > 0 else 0.0
         suffix = f" ({drift_note})" if drift_note else ""
 
-        if odds_10 <= 1.0:
+        if odds_10 <= 0.0:
+            tier = "PASS"
+            note = "Empty pool or unavailable payout from /predict/calc (effective odds 0.00x)"
+        elif odds_10 <= 1.0:
             tier = "TRAP"
             note = (
                 f"Time-weight / heavy-favorite trap: 10 coins return {pred_10:.1f} coins "
@@ -368,7 +505,7 @@ def evaluate_prediction_options(
             note = (
                 f"Hold for late snipe: snapshot EV {raw_ev_10*100:+.1f}% "
                 f"(discounted {term_odds_10:.2f}x / conservative EV {cons_ev_10*100:+.1f}%), "
-                f"{hours_to_close:.1f}h to close — re-probe 3-8h before close"
+                f"{safe_hours:.1f}h to close — re-probe 3-8h before close"
             )
         elif cons_ev_10 >= 0.15 and edge_pp >= 8.0 and rec_coins > 0:
             tier = "STRONG"

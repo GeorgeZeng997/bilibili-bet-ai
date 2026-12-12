@@ -2,22 +2,20 @@ import argparse
 import dataclasses
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from auth import interactive_qr_login, parse_cookie_string
-from bili_client import BiliClient
+from bili_client import BiliClient, ESPORTS_MAX_COINS_PER_QUESTION, redact_secrets
 from ledger import BetLedger
 from quant import (
     evaluate_prediction_options,
     parse_hours_to_close,
     parse_pool_coins,
 )
-
-# Bilibili's traditional Esports Match Center caps each question at 10 coins (code=75204 if exceeded).
-ESPORTS_MAX_COINS_PER_QUESTION = 10
 
 CATEGORY_MAP = {
     "all": (0, "All"),
@@ -31,14 +29,83 @@ CATEGORY_MAP = {
 }
 
 
+def _fail(message: str) -> None:
+    print(f"Error: {message}")
+    sys.exit(1)
+
+
+def _validate_finite_float(
+    value: float,
+    name: str,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    strict_min: bool = False,
+) -> float:
+    if not math.isfinite(value):
+        _fail(f"{name} must be a finite number, got {value!r}.")
+    if min_val is not None:
+        if strict_min and value <= min_val:
+            _fail(f"{name} must be > {min_val}, got {value}.")
+        if not strict_min and value < min_val:
+            _fail(f"{name} must be >= {min_val}, got {value}.")
+    if max_val is not None and value > max_val:
+        _fail(f"{name} must be <= {max_val}, got {value}.")
+    return value
+
+
+def parse_probs_arg(probs_raw: str) -> Dict[int, float]:
+    """Parses and strictly validates `--probs '1:0.65,2:0.35'` arguments."""
+    if not probs_raw or not probs_raw.strip():
+        raise ValueError("no valid option probabilities provided. Expected format like --probs '1:0.65,2:0.35'.")
+
+    true_probs: Dict[int, float] = {}
+    for part in probs_raw.split(","):
+        pair = part.strip()
+        if not pair:
+            continue
+        if ":" not in pair:
+            raise ValueError(f"malformed probability entry '{pair}'. Expected '<opt_idx>:<prob>' (e.g. '1:0.65').")
+        k_str, v_str = pair.split(":", 1)
+        try:
+            opt_idx = int(k_str.strip())
+        except ValueError as exc:
+            raise ValueError(f"option index must be an integer, got '{k_str.strip()}' in '{pair}'.") from exc
+        if opt_idx < 0:
+            raise ValueError(f"option index must be >= 0, got {opt_idx} in '{pair}'.")
+        try:
+            prob_val = float(v_str.strip())
+        except ValueError as exc:
+            raise ValueError(f"probability must be numeric, got '{v_str.strip()}' in '{pair}'.") from exc
+        if not math.isfinite(prob_val) or prob_val < 0.0 or prob_val > 1.0:
+            raise ValueError(
+                f"probability must be finite and within [0.0, 1.0], got '{pair}' (e.g. use 0.65 for 65%)."
+            )
+        if opt_idx in true_probs:
+            raise ValueError(f"duplicate option index {opt_idx} in --probs.")
+        true_probs[opt_idx] = prob_val
+
+    if not true_probs:
+        raise ValueError("no valid option probabilities parsed. Expected format like --probs '1:0.65,2:0.35'.")
+    return true_probs
+
+
 def cmd_login(args: argparse.Namespace) -> None:
     client = BiliClient()
-    if args.cookie:
-        cookies = parse_cookie_string(args.cookie)
+    raw_cookie = args.cookie
+    if not raw_cookie and getattr(args, "cookie_stdin", False):
+        raw_cookie = sys.stdin.read().strip()
+    if not raw_cookie and getattr(args, "cookie_env", False):
+        raw_cookie = os.environ.get("BILIBET_COOKIE", "").strip()
+
+    if raw_cookie:
+        cookies = parse_cookie_string(raw_cookie)
+        if not cookies or not cookies.get("SESSDATA") or not cookies.get("bili_jct"):
+            _fail("Cookie string must contain both SESSDATA and bili_jct tokens.")
         client.save_cookies(cookies)
         nav = client.get_nav_info()
-        if nav.get("code") == 0 and nav.get("data", {}).get("isLogin"):
-            uname = nav["data"].get("uname")
+        nav_data = nav.get("data") if isinstance(nav, dict) else None
+        if nav.get("code") == 0 and isinstance(nav_data, dict) and nav_data.get("isLogin"):
+            uname = nav_data.get("uname")
             coins = client.get_coin_balance()
             print(f"Cookie imported successfully! Account: {uname} | Coin balance: {coins}")
         else:
@@ -52,29 +119,48 @@ def sync_plaza_settlements(client: BiliClient, ledger: BetLedger, pages: int = 2
     """Syncs settled Prediction Plaza records (`show_status == 3`) into local SQLite ledger."""
     updated = 0
     seen_ids = set()
-    for page in range(1, pages + 1):
+    for page in range(1, max(1, int(pages)) + 1):
         res = client.get_plaza_mine_records(page=page, page_size=20)
-        if res.get("code") != 0:
+        if not isinstance(res, dict) or res.get("code") != 0:
             break
-        rec_list = (res.get("data") or {}).get("list") or []
-        if not rec_list:
+        data = res.get("data")
+        rec_list = data.get("list") if isinstance(data, dict) else None
+        if not isinstance(rec_list, list) or not rec_list:
             break
         for r in rec_list:
-            pid = int(r.get("predict_id") or 0)
-            if not pid or pid in seen_ids:
+            if not isinstance(r, dict):
+                continue
+            try:
+                pid = int(r.get("predict_id") or 0)
+            except (ValueError, TypeError):
+                continue
+            if pid <= 0 or pid in seen_ids:
                 continue
             seen_ids.add(pid)
-            if int(r.get("show_status") or 0) == 3:
+            try:
+                show_status = int(r.get("show_status") or 0)
+            except (ValueError, TypeError):
+                continue
+            if show_status == 3:
                 try:
                     gain = float(r.get("total_profit") or 0.0)
                 except (ValueError, TypeError):
                     gain = 0.0
-                status = "WON" if gain >= 0.0 else "LOST"
+                if not math.isfinite(gain):
+                    gain = 0.0
+                if gain > 0.0:
+                    status = "WON"
+                elif gain < 0.0:
+                    status = "LOST"
+                else:
+                    status = "VOID"
                 updated += ledger.update_settlement(pid, status, gain, source="plaza")
     return updated
 
 
 def cmd_status(args: argparse.Namespace) -> None:
+    if args.limit < 1:
+        _fail("--limit must be >= 1.")
     client = BiliClient()
     ledger = BetLedger()
     print("=" * 75)
@@ -82,14 +168,14 @@ def cmd_status(args: argparse.Namespace) -> None:
     print("=" * 75)
     if client.is_logged_in:
         nav = client.get_nav_info()
-        data = nav.get("data") or {}
-        if data.get("isLogin"):
+        data = nav.get("data") if isinstance(nav, dict) else None
+        if isinstance(data, dict) and data.get("isLogin"):
             coins = client.get_coin_balance()
             print(f"Login Status : Logged in ({data.get('uname')}, UID: {data.get('mid')})")
             print(f"Coin Balance : {coins:.1f} coins")
             try:
                 ov = client.get_plaza_mine_overview()
-                if ov.get("code") == 0 and ov.get("data"):
+                if isinstance(ov, dict) and ov.get("code") == 0 and isinstance(ov.get("data"), dict):
                     od = ov["data"]
                     print(
                         f"Plaza Summary: Available {od.get('balance')} coins | "
@@ -112,9 +198,10 @@ def cmd_status(args: argparse.Namespace) -> None:
 
     summary = ledger.get_summary()
     if summary["total_bets"] > 0:
+        void_part = f" | Void {summary['void']}" if summary.get("void", 0) > 0 else ""
         print(
             f"Local Ledger : {summary['total_bets']} total | "
-            f"Won {summary['won']} | Lost {summary['lost']} | "
+            f"Won {summary['won']} | Lost {summary['lost']}{void_part} | "
             f"Pending {summary['pending']} ({summary['pending_coins']} coins) | "
             f"Realized PnL {summary['realized_pnl']:+.1f} coins"
         )
@@ -136,8 +223,10 @@ def cmd_status(args: argparse.Namespace) -> None:
                 badge = f"WON {b.get('actual_gain', 0.0):+.1f}"
             elif st == "LOST":
                 badge = f"LOST {b.get('actual_gain', 0.0):+.1f}"
+            elif st == "VOID":
+                badge = f"VOID {b.get('actual_gain', 0.0):+.1f}"
             else:
-                badge = "PENDING"
+                badge = st
             print(
                 f"  [{ts}] [{badge}] [{b['source']}#{b['predict_id']}] {b['title']} -> "
                 f"[{b['opt_desc']}] {b['coins']} coins (entry odds: {b['effective_odds']:.2f}x, EV: {b['ev_ratio']*100:+.1f}%)"
@@ -176,7 +265,7 @@ def cmd_analytics(args: argparse.Namespace) -> None:
     print(
         f"Total Bets     : {metrics['total_bets']} "
         f"(Settled: {metrics['settled_bets']} | Won: {metrics['won']} | Lost: {metrics['lost']} | "
-        f"Pending: {metrics['pending']} [{metrics['pending_coins']} coins])"
+        f"Void: {metrics.get('void', 0)} | Pending: {metrics['pending']} [{metrics['pending_coins']} coins])"
     )
     print(f"Settled Stake  : {metrics['settled_staked_coins']} coins")
     print(
@@ -208,6 +297,7 @@ def cmd_analytics(args: argparse.Namespace) -> None:
 
 
 def cmd_scan(args: argparse.Namespace) -> None:
+    _validate_finite_float(args.max_hours, "--max-hours", min_val=0.0)
     client = BiliClient()
     categories_to_scan: List[str] = []
     if args.category == "by-tab":
@@ -257,9 +347,13 @@ def cmd_scan(args: argparse.Namespace) -> None:
     if args.include_esports:
         raw_esports = client.get_esports_questions()
         for item in raw_esports:
+            if not isinstance(item, dict):
+                continue
             contest = item.get("contest") or {}
             season = contest.get("season") or {}
             for q in item.get("questions") or []:
+                if not isinstance(q, dict):
+                    continue
                 esports_list.append(
                     {
                         "contest_id": contest.get("id"),
@@ -276,6 +370,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
                                 "odds": d.get("odds"),
                             }
                             for d in (q.get("details") or [])
+                            if isinstance(d, dict)
                         ],
                     }
                 )
@@ -323,26 +418,27 @@ def cmd_scan(args: argparse.Namespace) -> None:
 
 
 def cmd_calc(args: argparse.Namespace) -> None:
+    if args.id <= 0:
+        _fail("--id must be a positive integer.")
+    _validate_finite_float(args.bankroll, "--bankroll", min_val=0.0)
+    _validate_finite_float(args.kelly, "--kelly", min_val=0.0, max_val=1.0, strict_min=True)
+    if args.max_bet < 1:
+        _fail("--max-bet must be >= 1.")
+    _validate_finite_float(args.pool_coins, "--pool-coins", min_val=0.0)
+    _validate_finite_float(args.hours_to_close, "--hours-to-close")
+    _validate_finite_float(args.snipe_window, "--snipe-window", min_val=0.0)
+
+    try:
+        true_probs = parse_probs_arg(args.probs)
+    except ValueError as exc:
+        _fail(str(exc))
+
     client = BiliClient()
     bankroll = args.bankroll
     if bankroll <= 0 and client.is_logged_in:
         bankroll = client.get_coin_balance()
     if bankroll <= 0:
         bankroll = 500.0
-
-    true_probs: Dict[int, float] = {}
-    for pair in args.probs.split(","):
-        pair = pair.strip()
-        if ":" in pair:
-            k, v = pair.split(":", 1)
-            prob_val = float(v.strip())
-            if prob_val < 0.0 or prob_val > 1.0:
-                print(f"Error: probability must be within [0.0, 1.0], got '{pair}' (e.g. use 0.65 for 65%).")
-                sys.exit(1)
-            true_probs[int(k.strip())] = prob_val
-    if not true_probs:
-        print("Error: no valid option probabilities parsed. Expected format like --probs '1:0.65,2:0.35'.")
-        sys.exit(1)
 
     title = args.title or ""
     pool_coins = args.pool_coins
@@ -352,15 +448,15 @@ def cmd_calc(args: argparse.Namespace) -> None:
     # Automatically enrich metadata (title, options, pool_coins, close_time) from /predict/detail
     try:
         dres = client.get_plaza_detail(args.id)
-        if dres.get("code") == 0 and dres.get("data"):
-            ddata = dres["data"]
+        ddata = dres.get("data") if isinstance(dres, dict) else None
+        if dres.get("code") == 0 and isinstance(ddata, dict):
             if not title and ddata.get("title"):
                 title = str(ddata["title"])
             if pool_coins <= 0 and ddata.get("total_coin") is not None:
                 pool_coins = parse_pool_coins(str(ddata["total_coin"]))
             if hours_to_close is None and ddata.get("close_time"):
                 hours_to_close = parse_hours_to_close(str(ddata["close_time"]))
-            if ddata.get("options"):
+            if isinstance(ddata.get("options"), list):
                 options = [
                     {
                         "opt_idx": int(o["opt_idx"]),
@@ -368,7 +464,7 @@ def cmd_calc(args: argparse.Namespace) -> None:
                         "percent": float(o.get("percent") or 0.0),
                     }
                     for o in ddata["options"]
-                    if int(o["opt_idx"]) in true_probs
+                    if isinstance(o, dict) and "opt_idx" in o and int(o["opt_idx"]) in true_probs
                 ]
     except Exception:
         pass
@@ -434,25 +530,45 @@ def cmd_calc(args: argparse.Namespace) -> None:
 
 
 def cmd_bet(args: argparse.Namespace) -> None:
+    if args.id <= 0:
+        _fail("--id must be a positive integer.")
     if args.coins <= 0:
-        print("Error: bet amount (--coins) must be greater than 0.")
-        sys.exit(1)
-    client = BiliClient()
-    ledger = BetLedger()
-    if not args.dry_run and not client.is_logged_in:
-        print("Error: Not logged into Bilibili! Run `python cli.py login` first (or pass --dry-run to simulate).")
-        sys.exit(1)
+        _fail("bet amount (--coins) must be greater than 0.")
+    if args.max_single_bet < 0:
+        _fail("--max-single-bet must be >= 0.")
+    if args.max_single_bet > 0 and args.coins > args.max_single_bet:
+        _fail(
+            f"bet amount ({args.coins} coins) exceeds --max-single-bet cap ({args.max_single_bet} coins)."
+        )
 
-    if args.source == "esports":
-        if not args.qid or not args.detail_id:
-            print("Error: esports bet requires --id (contest_id), --qid (question_id), and --detail-id (detail_id).")
-            sys.exit(1)
+    _validate_finite_float(args.prob, "--prob", min_val=0.0, max_val=1.0)
+    _validate_finite_float(args.odds, "--odds", min_val=0.0)
+    _validate_finite_float(args.bankroll, "--bankroll", min_val=0.0)
+    _validate_finite_float(args.max_exposure_pct, "--max-exposure-pct", min_val=0.0, max_val=1.0)
+    _validate_finite_float(args.max_drawdown, "--max-drawdown", min_val=0.0)
+    _validate_finite_float(args.max_daily_loss, "--max-daily-loss", min_val=0.0)
+    if args.max_daily_coins < 0:
+        _fail("--max-daily-coins must be >= 0.")
+
+    # Safe-by-default: dry-run unless --execute is explicitly passed (and --dry-run always wins)
+    is_dry_run = bool(args.dry_run or not args.execute)
+
+    if args.source == "plaza":
+        if args.opt < 0:
+            _fail("--opt must be >= 0 for Prediction Plaza bets.")
+    elif args.source == "esports":
+        if args.qid <= 0 or args.detail_id <= 0:
+            _fail("esports bet requires positive --id (contest_id), --qid (question_id), and --detail-id (detail_id).")
         if args.coins > ESPORTS_MAX_COINS_PER_QUESTION:
-            print(
-                f"Error: Esports Match Center (/x/esports/guess/add) caps each question at {ESPORTS_MAX_COINS_PER_QUESTION} coins; "
+            _fail(
+                f"Esports Match Center (/x/esports/guess/add) caps each question at {ESPORTS_MAX_COINS_PER_QUESTION} coins; "
                 f"got --coins={args.coins} (exceeding triggers code=75204)."
             )
-            sys.exit(1)
+
+    client = BiliClient()
+    ledger = BetLedger()
+    if not is_dry_run and not client.is_logged_in:
+        _fail("Not logged into Bilibili! Run `python cli.py login` first (or omit --execute for dry-run simulation).")
 
     bankroll = args.bankroll
     if bankroll <= 0.0 and client.is_logged_in:
@@ -462,90 +578,135 @@ def cmd_bet(args: argparse.Namespace) -> None:
             bankroll = 0.0
 
     target_pid = args.id if args.source == "plaza" else args.qid
-    risk_check = ledger.check_risk_guardrails(
-        proposed_coins=args.coins,
-        bankroll=bankroll,
-        max_exposure_pct=args.max_exposure_pct,
-        max_drawdown_coins=args.max_drawdown,
-        source=args.source,
-        predict_id=target_pid,
-        prevent_duplicate_pending=args.no_duplicate,
+    idem_key = args.idempotency_key.strip() or None
+    mode_hint = (
+        ""
+        if args.dry_run
+        else " | Default dry-run safety active: pass --execute to place a real bet"
     )
-    if not risk_check["allowed"]:
-        print("Risk Guardrail Blocked Execution:")
-        for reason in risk_check["reasons"]:
-            print(f"  - {reason}")
-        sys.exit(1)
 
+    if is_dry_run:
+        risk_check = ledger.check_risk_guardrails(
+            proposed_coins=args.coins,
+            bankroll=bankroll,
+            max_exposure_pct=args.max_exposure_pct,
+            max_drawdown_coins=args.max_drawdown,
+            max_daily_loss_coins=args.max_daily_loss,
+            max_daily_coins=args.max_daily_coins,
+            source=args.source,
+            predict_id=target_pid,
+            prevent_duplicate_pending=args.no_duplicate,
+            idempotency_key=idem_key,
+        )
+        if not risk_check["allowed"]:
+            print("Risk Guardrail Blocked Execution:")
+            for reason in risk_check["reasons"]:
+                print(f"  - {reason}")
+            sys.exit(1)
+
+        if args.source == "plaza":
+            est = client.calc_plaza_award(args.id, args.opt, args.coins)
+            eff_odds = est / float(args.coins) if est > 0 and args.coins > 0 else 0.0
+            ev_ratio = (args.prob * eff_odds - 1.0) if args.prob > 0 and eff_odds > 0 else 0.0
+            print(
+                f"[DRY-RUN] Simulated [Prediction Plaza #{args.id}] Option {args.opt} | Stake: {args.coins} coins | "
+                f"Snapshot Return: {est:.1f} coins ({eff_odds:.2f}x) | EV: {ev_ratio*100:+.1f}% | "
+                f"Projected Exposure: {risk_check['projected_exposure_pct']:.1f}% "
+                f"(No API mutation or ledger write{mode_hint})."
+            )
+            return
+
+        ev_ratio = (args.prob * args.odds - 1.0) if args.prob > 0 and args.odds > 0 else 0.0
+        print(
+            f"[DRY-RUN] Simulated [Esports cid={args.id} qid={args.qid}] detail_id={args.detail_id} | "
+            f"Stake: {args.coins} coins | Odds: {args.odds:.2f}x | EV: {ev_ratio*100:+.1f}% | "
+            f"Projected Exposure: {risk_check['projected_exposure_pct']:.1f}% "
+            f"(No API mutation or ledger write{mode_hint})."
+        )
+        return
+
+    # Live execution path (--execute without --dry-run):
+    # Probe snapshot odds first (plaza), then atomically check guardrails + reserve ledger slot
     if args.source == "plaza":
         est = client.calc_plaza_award(args.id, args.opt, args.coins)
         eff_odds = est / float(args.coins) if est > 0 and args.coins > 0 else 0.0
         ev_ratio = (args.prob * eff_odds - 1.0) if args.prob > 0 and eff_odds > 0 else 0.0
-        if args.dry_run:
-            print(
-                f"[DRY-RUN] Simulated [Prediction Plaza #{args.id}] Option {args.opt} | Stake: {args.coins} coins | "
-                f"Snapshot Return: {est:.1f} coins ({eff_odds:.2f}x) | EV: {ev_ratio*100:+.1f}% | "
-                f"Projected Exposure: {risk_check['projected_exposure_pct']:.1f}% (No API mutation or ledger write)."
-            )
-            return
-        print(
-            f"Placing bet on [Prediction Plaza #{args.id}] Option {args.opt} with {args.coins} coins "
-            f"(snapshot est. return {est:.1f} coins, {eff_odds:.2f}x)..."
-        )
-        res = client.place_plaza_bet(predict_id=args.id, opt_idx=args.opt, coins=args.coins)
-        if res.get("code") == 0:
-            print("Bet placed successfully! Response:", json.dumps(res.get("data", {}), ensure_ascii=False))
-            ledger.record_bet(
-                source="plaza",
-                predict_id=args.id,
-                title=args.title or f"Plaza#{args.id}",
-                opt_idx=args.opt,
-                opt_desc=args.opt_desc or f"Option {args.opt}",
-                coins=args.coins,
-                effective_odds=eff_odds,
-                true_prob=args.prob,
-                ev_ratio=ev_ratio,
-                expected_return=est,
-                reason=args.reason,
-            )
-        else:
-            print(f"Bet failed (code={res.get('code')}): {res.get('message')}")
-            sys.exit(1)
-
-    elif args.source == "esports":
+        bet_title = args.title or f"Plaza#{args.id}"
+        bet_opt_idx = args.opt
+        bet_opt_desc = args.opt_desc or f"Option {args.opt}"
+        expected_return = est
+    else:
+        eff_odds = args.odds
         ev_ratio = (args.prob * args.odds - 1.0) if args.prob > 0 and args.odds > 0 else 0.0
-        if args.dry_run:
+        bet_title = args.title or f"Esports#{args.id}_Q{args.qid}"
+        bet_opt_idx = args.detail_id
+        bet_opt_desc = args.opt_desc or str(args.detail_id)
+        expected_return = args.coins * args.odds
+
+    reservation = ledger.reserve_bet_with_guardrails(
+        source=args.source,
+        predict_id=target_pid,
+        title=bet_title,
+        opt_idx=bet_opt_idx,
+        opt_desc=bet_opt_desc,
+        coins=args.coins,
+        effective_odds=eff_odds,
+        true_prob=args.prob,
+        ev_ratio=ev_ratio,
+        expected_return=expected_return,
+        reason=args.reason,
+        bankroll=bankroll,
+        max_exposure_pct=args.max_exposure_pct,
+        max_drawdown_coins=args.max_drawdown,
+        max_daily_loss_coins=args.max_daily_loss,
+        max_daily_coins=args.max_daily_coins,
+        prevent_duplicate_pending=args.no_duplicate,
+        idempotency_key=idem_key,
+    )
+    if not reservation["allowed"]:
+        print("Risk Guardrail Blocked Execution:")
+        for reason in reservation["reasons"]:
+            print(f"  - {reason}")
+        sys.exit(1)
+
+    bet_id = int(reservation["bet_id"])
+    try:
+        if args.source == "plaza":
             print(
-                f"[DRY-RUN] Simulated [Esports cid={args.id} qid={args.qid}] detail_id={args.detail_id} | "
-                f"Stake: {args.coins} coins | Odds: {args.odds:.2f}x | EV: {ev_ratio*100:+.1f}% | "
-                f"Projected Exposure: {risk_check['projected_exposure_pct']:.1f}% (No API mutation or ledger write)."
+                f"Placing bet on [Prediction Plaza #{args.id}] Option {args.opt} with {args.coins} coins "
+                f"(snapshot est. return {expected_return:.1f} coins, {eff_odds:.2f}x)..."
             )
-            return
-        print(f"Placing bet on [Esports cid={args.id} qid={args.qid}] detail_id={args.detail_id} with {args.coins} coins...")
-        res = client.place_esports_bet(
-            contest_id=args.id,
-            question_id=args.qid,
-            detail_id=args.detail_id,
-            coins=args.coins,
-        )
-        if res.get("code") == 0:
-            print("Esports bet placed successfully!")
-            ledger.record_bet(
-                source="esports",
-                predict_id=args.qid,
-                title=args.title or f"Esports#{args.id}_Q{args.qid}",
-                opt_idx=args.detail_id,
-                opt_desc=args.opt_desc or str(args.detail_id),
-                coins=args.coins,
-                effective_odds=args.odds,
-                true_prob=args.prob,
-                ev_ratio=ev_ratio,
-                expected_return=args.coins * args.odds,
-                reason=args.reason,
-            )
+            res = client.place_plaza_bet(predict_id=args.id, opt_idx=args.opt, coins=args.coins)
         else:
-            print(f"Esports bet failed (code={res.get('code')}): {res.get('message')}")
-            sys.exit(1)
+            print(
+                f"Placing bet on [Esports cid={args.id} qid={args.qid}] detail_id={args.detail_id} "
+                f"with {args.coins} coins..."
+            )
+            res = client.place_esports_bet(
+                contest_id=args.id,
+                question_id=args.qid,
+                detail_id=args.detail_id,
+                coins=args.coins,
+            )
+    except Exception as exc:
+        ledger.cancel_reserved_bet(bet_id)
+        _fail(f"Bet request aborted and reservation released: {redact_secrets(str(exc))}")
+
+    if isinstance(res, dict) and res.get("code") == 0:
+        ledger.confirm_reserved_bet(bet_id)
+        if args.source == "plaza":
+            print("Bet placed successfully! Response:", json.dumps(res.get("data", {}), ensure_ascii=False))
+        else:
+            print("Esports bet placed successfully!")
+    else:
+        ledger.cancel_reserved_bet(bet_id)
+        code = res.get("code") if isinstance(res, dict) else "unknown"
+        msg = redact_secrets(str(res.get("message"))) if isinstance(res, dict) else "malformed response"
+        if args.source == "plaza":
+            print(f"Bet failed (code={code}): {msg}")
+        else:
+            print(f"Esports bet failed (code={code}): {msg}")
+        sys.exit(1)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -556,6 +717,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_login = sub.add_parser("login", help="Authenticate via QR code or browser Cookie string")
     p_login.add_argument("--cookie", type=str, default="", help="Paste raw browser Cookie header string directly")
+    p_login.add_argument("--cookie-stdin", action="store_true", help="Read raw Cookie header string from stdin (avoids shell history)")
+    p_login.add_argument("--cookie-env", action="store_true", help="Read raw Cookie header string from BILIBET_COOKIE environment variable")
     p_login.set_defaults(func=cmd_login)
 
     p_status = sub.add_parser("status", help="Show account coin balance, auto-sync settled PnL, and view local ledger")
@@ -566,7 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_analytics = sub.add_parser(
         "analytics",
-        help="Compute portfolio ROI %, Profit Factor, Max Drawdown, Brier calibration score, and export CSV/JSON",
+        help="Compute portfolio ROI %%, Profit Factor, Max Drawdown, Brier calibration score, and export CSV/JSON",
     )
     p_analytics.add_argument("--no-sync", action="store_true", help="Skip syncing settled outcomes before computing analytics")
     p_analytics.add_argument("--export", type=str, default="", help="Export full ledger history to .csv or .json")
@@ -605,7 +768,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_calc.add_argument("--json", action="store_true", help="Output Kelly analysis as JSON")
     p_calc.set_defaults(func=cmd_calc)
 
-    p_bet = sub.add_parser("bet", help="Execute (or --dry-run simulate) a coin bet with portfolio risk guardrails")
+    p_bet = sub.add_parser(
+        "bet",
+        help="Simulate (default dry-run) or --execute a coin bet with portfolio risk guardrails",
+    )
     p_bet.add_argument("--source", choices=["plaza", "esports"], default="plaza", help="Market channel")
     p_bet.add_argument("--id", type=int, required=True, help="predict_id for plaza, or contest_id for esports")
     p_bet.add_argument("--opt", type=int, default=1, help="Option index opt_idx for plaza (e.g. 1, 2)")
@@ -617,8 +783,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_bet.add_argument("--prob", type=float, default=0.0, help="Estimated true win probability")
     p_bet.add_argument("--odds", type=float, default=0.0, help="Decimal odds for esports")
     p_bet.add_argument("--reason", type=str, default="", help="Rationale note for ledger record")
-    p_bet.add_argument("--dry-run", action="store_true", help="Simulate odds, EV, and risk checks without placing real bets")
+    p_bet.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Force dry-run simulation (overrides --execute; dry-run is also the safe default)",
+    )
+    p_bet.add_argument(
+        "--execute",
+        action="store_true",
+        help="Explicitly authorize placing a real coin bet on Bilibili (required for live execution)",
+    )
     p_bet.add_argument("--bankroll", type=float, default=0.0, help="Override bankroll for exposure guardrail check")
+    p_bet.add_argument(
+        "--max-single-bet",
+        type=int,
+        default=200,
+        help="Local single-bet coin cap to prevent fat-finger stakes (default: 200; set 0 to disable)",
+    )
     p_bet.add_argument(
         "--max-exposure-pct",
         type=float,
@@ -630,6 +811,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Drawdown circuit breaker in coins (blocks new bets when current drawdown >= limit; 0 disables)",
+    )
+    p_bet.add_argument(
+        "--max-daily-loss",
+        type=float,
+        default=0.0,
+        help="Daily stop-loss circuit breaker in coins (blocks new bets when today's realized loss >= limit; 0 disables)",
+    )
+    p_bet.add_argument(
+        "--max-daily-coins",
+        type=int,
+        default=0,
+        help="Maximum total coins allowed to be staked per local calendar day (0 disables)",
+    )
+    p_bet.add_argument(
+        "--idempotency-key",
+        type=str,
+        default="",
+        help="Optional unique client key to guarantee at-most-once bet execution across retries",
     )
     p_bet.add_argument(
         "--no-duplicate",

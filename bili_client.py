@@ -1,19 +1,83 @@
+import http.client
+import ipaddress
 import json
+import math
 import os
+import re
 import socket
 import ssl
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+ESPORTS_MAX_COINS_PER_QUESTION = 10
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap
+
+_SENSITIVE_COOKIE_KEYS = (
+    "SESSDATA",
+    "bili_jct",
+    "DedeUserID__ckMd5",
+    "refresh_token",
+    "sid",
+    "buvid_fp",
+)
+
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b(SESSDATA|bili_jct|csrf|refresh_token|DedeUserID__ckMd5|qrcode_key|access_key|sid)=([^&\s;,'\"}\]]+)"
+)
+_SENSITIVE_JSON_RE = re.compile(
+    r"""(?i)(["'])(SESSDATA|bili_jct|csrf|refresh_token|DedeUserID__ckMd5|qrcode_key|access_key|sid)\1\s*:\s*(["'])([^"']*)\3"""
+)
+_SENSITIVE_HEADER_RE = re.compile(
+    r"(?im)^(Cookie|Set-Cookie|Authorization)\s*:\s*([^\r\n]+)"
+)
+_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
 
 
-class DirectHTTPSConnection( urllib.request.HTTPSHandler ):
+def redact_secrets(text: str, extra_secrets: Optional[Iterable[str]] = None) -> str:
+    """Scrubs Bilibili session cookies, CSRF tokens, and auth keys from logs and errors."""
+    if not text:
+        return ""
+    scrubbed = str(text)
+    if extra_secrets:
+        for secret in sorted(
+            {str(s) for s in extra_secrets if s and len(str(s)) >= 4},
+            key=len,
+            reverse=True,
+        ):
+            scrubbed = scrubbed.replace(secret, "[REDACTED]")
+    scrubbed = _SENSITIVE_KV_RE.sub(r"\1=[REDACTED]", scrubbed)
+    scrubbed = _SENSITIVE_JSON_RE.sub(r"\1\2\1: \3[REDACTED]\3", scrubbed)
+    scrubbed = _SENSITIVE_HEADER_RE.sub(r"\1: [REDACTED]", scrubbed)
+    return scrubbed
+
+
+def _is_valid_public_ipv4(ip: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return addr not in _FAKE_IP_NET
+
+
+def _safe_nonneg_float(value: Any, default: float = 0.0) -> float:
+    try:
+        val = float(value)
+    except (ValueError, TypeError):
+        return default
+    if not math.isfinite(val) or val < 0.0:
+        return default
+    return val
+
+
+class DirectHTTPSConnection(urllib.request.HTTPSHandler):
     """
-    Bypasses local Clash/Mihomo Fake-IP (198.18.x.x) TLS EOF issues by resolving
-    bilibili/hdslb domains against domestic public DNS (223.5.5.5 / 119.29.29.29)
+    Bypasses local Clash/Mihomo Fake-IP (198.18.0.0/15) TLS EOF issues by resolving
+    bilibili/hdslb domains against domestic public DNS (223.5.5.5)
     while preserving proper SNI for TLS handshake.
     """
 
@@ -33,26 +97,30 @@ class DirectHTTPSConnection( urllib.request.HTTPSHandler ):
                 urllib.request.HTTPSHandler(context=ctx),
             )
             with opener.open(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                for ans in data.get("Answer", []):
-                    if ans.get("type") == 1 and ans.get("data"):
-                        ip = ans["data"]
-                        if not ip.startswith("198.18."):
-                            cls._dns_cache[host] = ip
-                            return ip
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) <= MAX_RESPONSE_BYTES:
+                    data = json.loads(raw.decode("utf-8", errors="replace"))
+                    answers = data.get("Answer") if isinstance(data, dict) else None
+                    if isinstance(answers, list):
+                        for ans in answers:
+                            if isinstance(ans, dict) and ans.get("type") == 1 and ans.get("data"):
+                                ip = str(ans["data"]).strip()
+                                if _is_valid_public_ipv4(ip):
+                                    cls._dns_cache[host] = ip
+                                    return ip
         except Exception:
             pass
-        # Fallback to system socket and always cache to avoid repeated DoH timeouts
+        # Fallback to system socket; only cache valid non-Fake-IP resolutions
         try:
             ip = socket.gethostbyname(host)
-            cls._dns_cache[host] = ip
+            if _is_valid_public_ipv4(ip):
+                cls._dns_cache[host] = ip
             return ip
         except Exception:
-            cls._dns_cache[host] = host
             return host
 
 
-class SNIHTTPSConnection(urllib.request.http.client.HTTPSConnection):
+class SNIHTTPSConnection(http.client.HTTPSConnection):
     def connect(self):
         real_ip = DirectHTTPSConnection.resolve_host(self.host)
         sock = socket.create_connection((real_ip, self.port), self.timeout, self.source_address)
@@ -97,34 +165,64 @@ class BiliClient:
             https_handler,
         )
 
+    def __repr__(self) -> str:
+        keys = sorted(self.cookies.keys())
+        return f"BiliClient(logged_in={self.is_logged_in}, cookie_keys={keys!r})"
+
+    def _sensitive_values(self) -> List[str]:
+        vals: List[str] = []
+        for k in _SENSITIVE_COOKIE_KEYS:
+            v = self.cookies.get(k)
+            if v:
+                vals.append(v)
+        return vals
+
+    def _redact(self, text: Any) -> str:
+        return redact_secrets(str(text), extra_secrets=self._sensitive_values())
+
     def load_cookies(self) -> None:
         if self.cookie_path.exists():
             try:
                 data = json.loads(self.cookie_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    self.cookies.update({str(k): str(v) for k, v in data.items() if v is not None})
+                    for k, v in data.items():
+                        if k and v is not None:
+                            ck = str(k).replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+                            cv = str(v).replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+                            if ck:
+                                self.cookies[ck] = cv
             except Exception:
                 pass
 
     def save_cookies(self, new_cookies: Dict[str, str]) -> None:
-        sanitized = {
-            str(k).replace("\r", "").replace("\n", "").strip(): str(v).replace("\r", "").replace("\n", "").strip()
-            for k, v in new_cookies.items()
-            if k and v is not None
-        }
+        sanitized: Dict[str, str] = {}
+        for k, v in new_cookies.items():
+            if not k or v is None:
+                continue
+            ck = str(k).replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+            cv = str(v).replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+            if ck:
+                sanitized[ck] = cv
         self.cookies.update(sanitized)
         self.cookie_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.cookie_path.with_suffix(f"{self.cookie_path.suffix}.tmp")
-        tmp_path.write_text(
-            json.dumps(self.cookies, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        payload = json.dumps(self.cookies, ensure_ascii=False, indent=2)
+        tmp_path = self.cookie_path.with_name(
+            f".{self.cookie_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         )
-        if os.name != "nt":
+        try:
+            if os.name != "nt":
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+            else:
+                tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, self.cookie_path)
+        except Exception:
             try:
-                os.chmod(tmp_path, 0o600)
+                tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        os.replace(tmp_path, self.cookie_path)
+            raise
 
     @property
     def is_logged_in(self) -> bool:
@@ -139,11 +237,28 @@ class BiliClient:
         for k, v in self.cookies.items():
             if not k or not v:
                 continue
-            ck = str(k).replace("\r", "").replace("\n", "").strip()
-            cv = str(v).replace("\r", "").replace("\n", "").strip()
+            ck = str(k).replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+            cv = str(v).replace("\r", "").replace("\n", "").replace("\x00", "").strip()
             if ck and cv:
                 parts.append(f"{ck}={cv}")
         return "; ".join(parts)
+
+    @staticmethod
+    def _is_retryable_exception(exc: Exception) -> bool:
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code == 429 or 500 <= exc.code < 600
+        return isinstance(
+            exc,
+            (
+                urllib.error.URLError,
+                TimeoutError,
+                socket.timeout,
+                OSError,
+                http.client.HTTPException,
+                json.JSONDecodeError,
+                ValueError,
+            ),
+        )
 
     def request_json(
         self,
@@ -155,11 +270,17 @@ class BiliClient:
         retries: int = 6,
         timeout: float = 8.0,
     ) -> Dict[str, Any]:
+        parsed_url = urllib.parse.urlparse(url)
+        if parsed_url.scheme != "https" or not parsed_url.netloc:
+            raise ValueError(f"Only HTTPS URLs are permitted, got: {self._redact(url)}")
+
         if params:
             qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}{qs}"
 
+        safe_timeout = timeout if (math.isfinite(timeout) and timeout > 0.0) else 8.0
+        method_upper = method.upper()
         headers = {
             "User-Agent": self.USER_AGENT,
             "Referer": referer or self.PLAZA_REFERER,
@@ -169,24 +290,36 @@ class BiliClient:
         }
 
         body_bytes = None
-        if method.upper() == "POST":
+        if method_upper == "POST":
             headers["Content-Type"] = "application/x-www-form-urlencoded"
             body_str = urllib.parse.urlencode(data or {})
             body_bytes = body_str.encode("utf-8")
 
         max_attempts = max(1, int(retries))
-        last_err = None
+        last_err: Optional[Exception] = None
         for attempt in range(max_attempts):
             try:
-                req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method.upper())
-                with self.opener.open(req, timeout=timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                    return json.loads(raw)
+                req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method_upper)
+                with self.opener.open(req, timeout=safe_timeout) as resp:
+                    raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+                    if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                        raise ValueError(f"Response exceeded {MAX_RESPONSE_BYTES} byte limit")
+                    raw = raw_bytes.decode("utf-8", errors="replace")
+                    parsed = json.loads(raw)
+                    if not isinstance(parsed, dict):
+                        raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+                    return parsed
             except Exception as e:
                 last_err = e
-                if attempt + 1 < max_attempts:
-                    time.sleep(0.4 * (attempt + 1))
-        raise RuntimeError(f"Request failed after {max_attempts} retries ({url}): {last_err}")
+                if attempt + 1 < max_attempts and self._is_retryable_exception(e):
+                    backoff = min(8.0, 0.4 * (2 ** attempt))
+                    time.sleep(backoff)
+                    continue
+                break
+
+        safe_url = self._redact(url)
+        safe_err = self._redact(last_err)
+        raise RuntimeError(f"Request failed after {attempt + 1} attempt(s) ({safe_url}): {safe_err}")
 
     # =========================================================================
     # Account & Auth APIs
@@ -196,13 +329,17 @@ class BiliClient:
 
     def get_coin_balance(self) -> float:
         res = self.request_json("https://account.bilibili.com/site/getCoin")
-        if res.get("code") == 0 and res.get("data"):
-            money = res["data"].get("money")
+        data = res.get("data")
+        if res.get("code") == 0 and isinstance(data, dict):
+            money = data.get("money")
             if money is not None:
-                return float(money)
+                parsed = _safe_nonneg_float(money, default=-1.0)
+                if parsed >= 0.0:
+                    return parsed
         nav = self.get_nav_info()
-        if nav.get("code") == 0 and nav.get("data"):
-            return float(nav["data"].get("money") or 0.0)
+        nav_data = nav.get("data")
+        if nav.get("code") == 0 and isinstance(nav_data, dict):
+            return _safe_nonneg_float(nav_data.get("money"), default=0.0)
         return 0.0
 
     # =========================================================================
@@ -211,8 +348,12 @@ class BiliClient:
     def get_plaza_tags(self) -> List[Dict[str, Any]]:
         res = self.request_json("https://api.bilibili.com/x/act-community/predict/tags")
         if res.get("code") != 0:
-            raise RuntimeError(f"get_plaza_tags error: {res}")
-        return res.get("data", {}).get("list", [])
+            raise RuntimeError(f"get_plaza_tags error: {self._redact(res)}")
+        data = res.get("data")
+        if not isinstance(data, dict):
+            return []
+        lst = data.get("list")
+        return lst if isinstance(lst, list) else []
 
     def get_plaza_list(
         self,
@@ -244,8 +385,9 @@ class BiliClient:
             data=payload,
         )
         if res.get("code") != 0:
-            raise RuntimeError(f"get_plaza_list error: {res}")
-        return res.get("data") or {"list": [], "has_more": False}
+            raise RuntimeError(f"get_plaza_list error: {self._redact(res)}")
+        data = res.get("data")
+        return data if isinstance(data, dict) else {"list": [], "has_more": False}
 
     def get_plaza_all_items(
         self,
@@ -264,7 +406,7 @@ class BiliClient:
         groups_by_id: Dict[int, Dict[str, Any]] = {}
         displayed: List[str] = []
 
-        for page in range(1, max_pages + 1):
+        for page in range(1, max(1, int(max_pages)) + 1):
             data = self.get_plaza_list(
                 classify_id=classify_id,
                 state_filter=state_filter,
@@ -274,21 +416,27 @@ class BiliClient:
                 page_size=30,
                 displayed_list=",".join(displayed),
             )
-            items = data.get("list") or []
+            items = data.get("list")
+            if not isinstance(items, list):
+                break
             for item in items:
+                if not isinstance(item, dict):
+                    continue
                 ct = item.get("card_type")
-                if ct == 1 and item.get("predict"):
+                if ct == 1 and isinstance(item.get("predict"), dict):
                     p = item["predict"]
-                    pid = p["id"]
-                    predicts_by_id[pid] = p
-                    displayed.append(str(pid))
-                elif ct == 2 and item.get("group"):
+                    pid = p.get("id")
+                    if pid is not None:
+                        predicts_by_id[int(pid)] = p
+                        displayed.append(str(pid))
+                elif ct == 2 and isinstance(item.get("group"), dict):
                     g = item["group"]
-                    gid = g["id"]
-                    groups_by_id[gid] = g
-                    for sub in g.get("preview_predicts") or []:
-                        if sub.get("id"):
-                            displayed.append(str(sub["id"]))
+                    gid = g.get("id")
+                    if gid is not None:
+                        groups_by_id[int(gid)] = g
+                        for sub in g.get("preview_predicts") or []:
+                            if isinstance(sub, dict) and sub.get("id"):
+                                displayed.append(str(sub["id"]))
 
             if not data.get("has_more") or not items:
                 break
@@ -305,14 +453,18 @@ class BiliClient:
                         page_size=30,
                         displayed_list=",".join(g_displayed),
                     )
-                    gitems = gdata.get("list") or []
+                    gitems = gdata.get("list")
+                    if not isinstance(gitems, list):
+                        break
                     for item in gitems:
-                        if item.get("card_type") == 1 and item.get("predict"):
+                        if isinstance(item, dict) and item.get("card_type") == 1 and isinstance(item.get("predict"), dict):
                             p = item["predict"]
-                            p["_group_id"] = gid
-                            p["_group_title"] = ginfo.get("title", "")
-                            predicts_by_id[p["id"]] = p
-                            g_displayed.append(str(p["id"]))
+                            pid = p.get("id")
+                            if pid is not None:
+                                p["_group_id"] = gid
+                                p["_group_title"] = ginfo.get("title", "")
+                                predicts_by_id[int(pid)] = p
+                                g_displayed.append(str(pid))
                     if not gdata.get("has_more") or not gitems:
                         break
 
@@ -320,26 +472,25 @@ class BiliClient:
 
     def get_plaza_detail(self, predict_id: int) -> Dict[str, Any]:
         """Requires login cookie; returns full detail including settle_reason and coin_cnt per option."""
-        res = self.request_json(
+        return self.request_json(
             "https://api.bilibili.com/x/act-community/predict/detail",
-            params={"predict_id": predict_id},
+            params={"predict_id": int(predict_id)},
         )
-        return res
 
     def calc_plaza_award(self, predict_id: int, opt_idx: int, coins: int) -> float:
         """
         Official Bilibili payout estimator (works WITHOUT login!).
         Returns the predicted total coins received (including stake) if `coins` are bet on `opt_idx` right now.
         """
+        if isinstance(coins, bool) or not isinstance(coins, int) or coins <= 0:
+            return 0.0
         res = self.request_json(
             "https://api.bilibili.com/x/act-community/predict/calc",
-            params={"predict_id": predict_id, "opt_idx": opt_idx, "coins": coins},
+            params={"predict_id": int(predict_id), "opt_idx": int(opt_idx), "coins": coins},
         )
-        if res.get("code") == 0 and res.get("data"):
-            try:
-                return float(res["data"].get("predicted", 0.0))
-            except (ValueError, TypeError):
-                return 0.0
+        data = res.get("data")
+        if res.get("code") == 0 and isinstance(data, dict):
+            return _safe_nonneg_float(data.get("predicted"), default=0.0)
         return 0.0
 
     def place_plaza_bet(
@@ -352,13 +503,18 @@ class BiliClient:
         """Places a coin bet on a Prediction Plaza item."""
         if not self.is_logged_in:
             raise RuntimeError("Not logged in! Run `python cli.py login` first.")
+        if isinstance(coins, bool) or not isinstance(coins, int) or coins <= 0:
+            raise ValueError(f"coins must be a positive integer, got {coins!r}")
+        if int(predict_id) <= 0 or int(opt_idx) < 0:
+            raise ValueError(f"Invalid plaza bet target predict_id={predict_id}, opt_idx={opt_idx}")
         payload = {
-            "predict_id": predict_id,
-            "opt_idx": opt_idx,
+            "predict_id": int(predict_id),
+            "opt_idx": int(opt_idx),
             "coins": coins,
             "platform": platform,
             "csrf": self.csrf,
         }
+        res: Dict[str, Any] = {}
         for attempt in range(3):
             res = self.request_json(
                 "https://api.bilibili.com/x/act-community/predict/bet",
@@ -379,7 +535,7 @@ class BiliClient:
     def get_plaza_mine_records(self, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
         return self.request_json(
             "https://api.bilibili.com/x/act-community/predict/mine/records",
-            params={"page": page, "page_size": page_size},
+            params={"page": max(1, int(page)), "page_size": max(1, int(page_size))},
         )
 
     # =========================================================================
@@ -388,12 +544,16 @@ class BiliClient:
     def get_esports_questions(self, pn: int = 1, ps: int = 50) -> List[Dict[str, Any]]:
         res = self.request_json(
             "https://api.bilibili.com/x/esports/guess/collection/question",
-            params={"pn": pn, "ps": ps},
+            params={"pn": max(1, int(pn)), "ps": max(1, int(ps))},
             referer=self.ESPORTS_REFERER,
         )
         if res.get("code") != 0:
             return []
-        return res.get("data", {}).get("list", [])
+        data = res.get("data")
+        if not isinstance(data, dict):
+            return []
+        lst = data.get("list")
+        return lst if isinstance(lst, list) else []
 
     def place_esports_bet(
         self,
@@ -404,10 +564,20 @@ class BiliClient:
     ) -> Dict[str, Any]:
         if not self.is_logged_in:
             raise RuntimeError("Not logged in! Run `python cli.py login` first.")
+        if isinstance(coins, bool) or not isinstance(coins, int) or coins <= 0:
+            raise ValueError(f"coins must be a positive integer, got {coins!r}")
+        if coins > ESPORTS_MAX_COINS_PER_QUESTION:
+            raise ValueError(
+                f"Esports Match Center caps each question at {ESPORTS_MAX_COINS_PER_QUESTION} coins; got {coins}"
+            )
+        if int(contest_id) <= 0 or int(question_id) <= 0 or int(detail_id) <= 0:
+            raise ValueError(
+                f"Invalid esports bet target contest_id={contest_id}, question_id={question_id}, detail_id={detail_id}"
+            )
         payload = {
-            "oid": contest_id,
-            "main_id": question_id,
-            "detail_id": detail_id,
+            "oid": int(contest_id),
+            "main_id": int(question_id),
+            "detail_id": int(detail_id),
             "count": coins,
             "is_fav": 0,
             "csrf": self.csrf,

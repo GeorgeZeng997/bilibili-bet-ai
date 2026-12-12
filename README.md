@@ -56,10 +56,10 @@ $$U(c) = p_{\text{true}} \ln\left(1 + \frac{c \cdot (O_{\text{term}}(c) - 1)}{B 
 - Markets with `hours_to_close > 24h` are automatically flagged as **`SNIPE_LATER`**, advising you to wait until the **`3–8h` Late-Sniping Window** (when pool maturity exceeds `90%`) unless overridden via `--ignore-drift`.
 - Any option with $O_{\text{eff}}(c) \le 1.00$ is flagged as a **`TRAP`** and blocked.
 
-### 4. Portfolio Risk Guardrails, Analytics & SQLite Ledger (`bili_client.py` & `ledger.py`)
-- **Resilient Direct HTTPS**: Uses proxy-bypassing direct TLS with exponential retry for read endpoints (`retries=6`), single-shot execution on non-idempotent bet mutations (`retries=1`), optional AliDNS DoH + SNI resolution (`use_doh_sni=True`) with verified TLS certificates, and automatic `-702` rate-limit backoff during batch betting.
-- **Portfolio Risk Guardrails & Dry-Run Simulation**: `cli.py bet` enforces configurable total-equity exposure caps (`--max-exposure-pct 0.35`), realized-drawdown circuit breakers (`--max-drawdown`), duplicate-position guards (`--no-duplicate`), and zero-mutation `--dry-run` simulation.
-- **Quantitative Portfolio Analytics & CSV/JSON Export**: `cli.py analytics` reconciles settled Plaza bets (`/predict/mine/records`) into `data/ledger.db` with proportional stake allocation, computing Win Rate, Settled ROI %, Profit Factor, Peak-to-Trough Max Drawdown, and Brier Probability Calibration Score, with one-flag export (`--export ledger.csv` or `--export ledger.json`).
+### 4. Portfolio Risk Guardrails, Atomic SQLite Ledger & Credential Security (`bili_client.py` & `ledger.py`)
+- **Resilient Direct HTTPS & Secret Redaction**: Uses HTTPS-only proxy-bypassing direct TLS with exponential backoff on transient errors (`429`/`5xx`/network timeouts), non-retrying permanent `4xx`, bounded response sizes, single-shot execution on non-idempotent bet mutations (`retries=1`), optional AliDNS DoH + SNI resolution (`use_doh_sni=True`) with verified TLS certificates, automatic `-702` rate-limit backoff, and automatic redaction of `SESSDATA`, `bili_jct`, `csrf`, `refresh_token`, and `qrcode_key` from all error messages and `repr()` output.
+- **Safe-by-Default Dry-Run & Portfolio Guardrails**: `cli.py bet` runs in **dry-run simulation mode by default** and requires an explicit `--execute` flag to place live coin bets (`--dry-run` always overrides `--execute`). Live execution enforces configurable single-bet caps (`--max-single-bet 200`), active total-equity exposure caps (`--max-exposure-pct 0.35`), realized-drawdown circuit breakers (`--max-drawdown`), daily stop-loss breakers (`--max-daily-loss`), daily stake caps (`--max-daily-coins`), duplicate-position guards (`--no-duplicate`), and `--idempotency-key` at-most-once execution inside atomic SQLite `BEGIN IMMEDIATE` WAL transactions.
+- **Quantitative Portfolio Analytics & Atomic CSV/JSON Export**: `cli.py analytics` reconciles settled Plaza bets (`/predict/mine/records`) into `data/ledger.db` with exact remainder-preserving proportional stake allocation (`WON`/`LOST`/`VOID`), computing Win Rate, Settled ROI %, Profit Factor, Peak-to-Trough Max Drawdown, and Brier Probability Calibration Score, with one-flag atomic export (`--export ledger.csv` or `--export ledger.json`).
 
 ### 5. Pure-Python Auto-Refreshing QR Login (`auth.py`)
 Includes a zero-Pillow pure-Python PNG encoder (`zlib` + `struct`) that generates `login_qr.png` and automatically refreshes it every 140 seconds (before Bilibili's 180s expiration window) until you scan and confirm on the Bilibili mobile app.
@@ -141,22 +141,25 @@ Option 1 [Canyon] (Crowd share: 25%):
 # Generates login_qr.png (auto-refreshes every 140s) for Bilibili App scanning
 python -X utf8 cli.py login
 
-# Or import an existing cookie string directly
-python -X utf8 cli.py login --cookie "SESSDATA=xxx; bili_jct=yyy; DedeUserID=zzz"
+# Or import an existing cookie string via stdin / environment variable (avoids shell history)
+echo "SESSDATA=xxx; bili_jct=yyy; DedeUserID=zzz" | python -X utf8 cli.py login --cookie-stdin
+# (or pass --cookie-env with BILIBET_COOKIE set, or --cookie "...")
 ```
 
-### 5. Place Bets (or Dry-Run) & Audit Portfolio Analytics
+### 5. Place Bets (Safe Dry-Run by Default) & Audit Portfolio Analytics
 
 ```bash
-# Dry-run simulate a bet (probes live payout, EV, and portfolio exposure caps without spending coins)
-python -X utf8 cli.py bet --source plaza --id 197 --opt 2 --coins 20 --prob 0.95 --bankroll 500 --dry-run
+# Default dry-run simulation (probes live payout, EV, and risk caps without spending coins)
+python -X utf8 cli.py bet --source plaza --id 197 --opt 2 --coins 20 --prob 0.95 --bankroll 500
 
-# Place a live bet on Prediction Plaza with duplicate & drawdown guardrails
-python -X utf8 cli.py bet --source plaza --id 197 --opt 2 --coins 20 --no-duplicate --max-exposure-pct 0.35 \
-  --title "Fed Dec Rate Hike?" --opt-desc "No" --prob 0.95 --reason "Crowd confused hike with cut"
+# Explicitly execute a live bet (--execute) with idempotency, duplicate, exposure & daily stop-loss guardrails
+python -X utf8 cli.py bet --source plaza --id 197 --opt 2 --coins 20 --execute \
+  --no-duplicate --max-exposure-pct 0.35 --max-daily-loss 50 --max-daily-coins 100 \
+  --idempotency-key plaza-197-opt2 --title "Fed Dec Rate Hike?" --opt-desc "No" \
+  --prob 0.95 --reason "Crowd confused hike with cut"
 
-# Place a bet on Esports Match Center (Note: Bilibili caps traditional esports bets at 10 coins per match)
-python -X utf8 cli.py bet --source esports --id 37754 --qid 11858 --detail-id 24320 --coins 10
+# Place a live bet on Esports Match Center (Note: Bilibili caps traditional esports bets at 10 coins per match)
+python -X utf8 cli.py bet --source esports --id 37754 --qid 11858 --detail-id 24320 --coins 10 --execute
 
 # Check current coin balance, official 6-month overview, and local SQLite ledger history
 python -X utf8 cli.py status
